@@ -4,7 +4,7 @@ Windows環境のシステムリソースをC言語でリアルタイム取得し
 
 C言語によるWindows APIを利用したシステム情報取得から、TCPソケット通信、Pythonによるデータ処理、Streamlitによる可視化までを一貫して実装しています。
 
-本プロジェクトはAIとのペアプログラミングを通じて開発し、実装後にコードレビューを行っています(詳細は[Known Limitations](#-known-limitations)参照)。
+本プロジェクトはAIとのペアプログラミングを通じて開発し、実装後にコードレビューを行っています。レビューで見つかった課題のうち主要なものは改修済みで、残っている課題は[Known Limitations](#️-known-limitations)にまとめています。
 
 ---
 
@@ -17,10 +17,10 @@ C言語によるWindows APIを利用したシステム情報取得から、TCP�
 - ディスク使用率
 - ネットワーク受信速度
 - ネットワーク送信速度
-- プロセス情報
-- プロセスごとのメモリ使用量
+- プロセスごとのメモリ使用量(TOP 10ランキング)
+- しきい値超えのアラート(CPU / メモリ / ディスク)
 
-取得したシステム情報はTCP通信を利用してPythonへ送信され、Python側で受信・蓄積したデータをStreamlit Dashboardでリアルタイムに可視化します。
+監視コアはDashboardの接続有無に関係なく常時計測してCSVに記録し、接続中のクライアントにはTCPでリアルタイム配信します。Python側で受信・蓄積したデータをStreamlit Dashboardで可視化します。
 
 ---
 
@@ -48,9 +48,12 @@ C言語によるWindows APIを利用したシステム情報取得から、TCP�
 │  │   ├─ Network                           │  │
 │  │   └─ Process                           │  │
 │  │                                        │  │
+│  │  Measurement Loop (always running)     │  │
 │  │  CSV Logging (logs/*.csv)              │  │
+│  │  Error Log (logs/error.log)            │  │
+│  │  Alert Detection (70% / 90%)           │  │
 │  │  Process Ranking (Top 10)              │  │
-│  │  TCP Server (127.0.0.1:5000)           │  │
+│  │  TCP Server (select, max 8 clients)    │  │
 │  └────────────────┬───────────────────────┘  │
 │                   │                          │
 │                   │ TCP / NDJSON             │
@@ -90,10 +93,10 @@ C言語によるWindows APIを利用したシステム情報取得から、TCP�
 
 C言語でWindows APIを利用してシステムリソースを取得します。
 
-- **CPU**: `GetSystemTimes()` を利用してCPU使用率を計算します
+- **CPU**: `GetSystemTimes()` の値を計測ごとに保存し、前回の計測との差分からCPU使用率を計算します(計測のために毎回1秒待つ必要がありません)
 - **Memory**: `GlobalMemoryStatusEx()` を利用してメモリ使用率を取得します
 - **Disk**: `GetDiskFreeSpaceExA()` を利用してCドライブのディスク使用状況を取得します
-- **Network**: `GetIfTable()` を利用して、稼働中のネットワークインターフェースの送受信バイト数の合計を取得し、前回の取得時点との差分からRX/TXを算出し、経過時間で割ってKB/sにします(JSON・CSVのキー名は`network_rx_kbps` / `network_tx_kbps`ですが、単位はKB/sです)
+- **Network**: `GetIfTable()` を利用して、稼働中のネットワークインターフェース(ループバックを除く)の送受信バイト数を取得し、前回の計測との差分を経過時間で割ってKB/sにします。`GetIfTable()`のカウンタは32bitで4GBごとに一周するため、インターフェースごとに前回値を保持して差分だけを64bitの合計に足し込み、一周しても値が飛ばないようにしています(JSON・CSVのキー名は`network_rx_kbps` / `network_tx_kbps`ですが、単位はKB/sです)
 
 ### 2. Process Monitoring
 
@@ -109,11 +112,16 @@ Windows上で動作しているプロセスを列挙し、プロセスごとの�
 
 メモリ使用量の多いプロセスをTOP 10ランキング形式で取得します。これにより、システムリソースを大量に消費しているプロセスを確認できます。
 
-メモリ使用量にはワーキングセットサイズ(`WorkingSetSize`)を使用します。対象は最大1024プロセスで、アクセス権限がなく情報を取得できないプロセスはスキップされます(スキップ数はコンソールに表示)。ランキングは計測5回に1回更新され、`logs/process_ranking.csv`に追記されます。
+- メモリ使用量にはワーキングセットサイズ(`WorkingSetSize`)を使用します
+- プロセスは必要最小限の権限(`PROCESS_QUERY_LIMITED_INFORMATION`)で開くため、取得できないプロセスが少なくなっています。それでもアクセスできないプロセスはスキップします(取得数・スキップ数はコンソールに表示)
+- 並べ替えには`qsort()`を使用しています
+- 対象は最大1024プロセスです
+- ランキングは計測5回に1回更新され、`logs/process_ranking.csv`に追記されます
+- プロセス名に`,`や`"`が含まれていても列がずれないよう、CSVのエスケープ(RFC 4180)を行っています
 
 ### 3. TCP Socket Communication
 
-C側がTCPサーバー、Python側がクライアントとして、TCPソケット(`127.0.0.1:5000`)で通信します。TCPで送信するのはCPU・メモリ・ディスク・ネットワークの計測値で、送信データにはNDJSON形式を採用しています。プロセスランキングはTCPでは送信せず、CSV経由でDashboardに渡します。
+C側がTCPサーバー、Python側がクライアントとして、TCPソケット(既定は`127.0.0.1:5000`)で通信します。TCPで送信するのはCPU・メモリ・ディスク・ネットワークの計測値で、送信データにはNDJSON形式を採用しています。プロセスランキングはTCPでは送信せず、CSV経由でDashboardに渡します。
 
 ```json
 {"timestamp":"2026-09-01 12:00:00","cpu":21.4,"memory":58.2,"disk":71.3,"network_rx_kbps":120.5,"network_tx_kbps":32.8}
@@ -121,25 +129,73 @@ C側がTCPサーバー、Python側がクライアントとして、TCPソケッ�
 
 NDJSONを採用することで、ストリームとして継続的にデータを送信できます。
 
-### 4. Robust TCP Transmission
+### 4. Multiple Clients with select()
+
+C側はシングルスレッドのまま`select()`でソケットを監視し、計測の待ち時間のあいだに接続の受け付けと切断の検知を行います。
+
+- 最大8クライアントまで同時に接続でき、計測値は接続中の全クライアントに配信されます
+- クライアントが接続した時点で、直近の計測値をすぐに送信します(次の計測まで待たせません)
+- 切断は`recv()`が0を返した時点で検知するため、次回の送信を待たずにすぐ気づけます
+- 受信を止めたクライアントがいても計測が止まらないよう、送信にタイムアウト(3秒)を設定し、タイムアウトしたクライアントは切断します
+
+### 5. Robust TCP Transmission
 
 TCPでは1回の`send()`ですべてのデータが送信されるとは限らないため、C側では`send_all()`を実装しています。
 
 ```c
-int send_all(SOCKET socket, const char *data, int length);
+static int send_all(SOCKET socket, const char *data, int length);
 ```
 
 これにより、送信途中でデータが分割された場合にも対応しています。
 
-### 5. Automatic Reconnection
+### 6. Continuous Monitoring & Reconnection
 
-Python Dashboardとの接続が切断された場合、C側は次回の送信失敗時に切断を検知し、接続を閉じて再び接続待機状態(`accept()`)に戻ります。Python側でも接続エラー発生時に再接続を試行します。なお、C側の計測・CSV記録はDashboardが接続している間のみ行われます([Known Limitations](#-known-limitations)参照)。
+計測とTCP通信を分離しているため、Dashboardが切断・再起動しても、C側は計測とCSV記録を続けます。Dashboardが再接続すれば、そのまま配信が再開されます。Python側でも接続エラー発生時に再接続を試行します。
 
 ```text
-Dashboard → Disconnect → C Server → Waiting for reconnect → Dashboard restart → Reconnect
+Dashboard → Disconnect → C Core (計測・CSV記録は継続) → Dashboard restart → Reconnect
 ```
 
-### 6. Thread-safe Data Management
+### 7. Error Logging & Graceful Shutdown
+
+- C側のエラーはコンソールに表示するとともに、日時付きで`logs/error.log`に追記されるため、後から発生履歴を確認できます
+- `logs/`フォルダが存在しない場合は起動時に自動で作成します
+- `Ctrl+C`で停止すると、ソケットを閉じてから終了します
+- 計測値の読み取りに失敗した回はスキップして記録し、監視自体は続行します
+
+### 8. Configuration
+
+ホスト・ポート・計測間隔は環境変数で変更できます(未設定なら既定値を使用。不正な値はエラーログに記録して既定値で起動します)。
+
+| 環境変数 | 内容 | 既定値 |
+|---|---|---|
+| `MONITOR_HOST` | 待ち受けアドレス | `127.0.0.1` |
+| `MONITOR_PORT` | TCPポート番号 | `5000` |
+| `MONITOR_INTERVAL_MS` | 計測間隔(ミリ秒、1000〜3600000) | `10000` |
+
+```powershell
+$env:MONITOR_PORT = "5050"
+$env:MONITOR_INTERVAL_MS = "5000"
+.\build\monitor.exe
+```
+
+※ 現時点ではPython側の接続先は固定のため、ホスト・ポートを変える場合はPython側も合わせて変更してください。
+
+### 9. Alert Detection
+
+C側が計測のたびにCPU / メモリ / ディスクの使用率をしきい値と比べ、レベルが変わったときだけ`logs/alert_log.csv`に記録します(悪化したときも、回復したときも記録)。
+
+| レベル | 条件 |
+|---|---|
+| NORMAL | 70%未満 |
+| WARNING | 70%以上 |
+| CRITICAL | 90%以上 |
+
+- 毎回記録するのではなく「変化したとき」だけ記録するので、高負荷が続いても同じアラートが大量に並びません
+- 回復の判定にはヒステリシス(5ポイント)を入れています。たとえばWARNINGからNORMALに戻るのは69%ではなく65%未満になったときです。70%前後を行き来する値でアラートが何度も出るのを防ぐためです
+- しきい値は`main.c`の`ALERT_WARNING_THRESHOLD` / `ALERT_CRITICAL_THRESHOLD`と`dashboard.py`の`WARNING_THRESHOLD` / `CRITICAL_THRESHOLD`で定義しています(両方そろえる必要があります)
+
+### 10. Thread-safe Data Management
 
 Python側ではバックグラウンドスレッドを利用してTCP通信を行っています。共有データへのアクセスには`threading.Lock()`を使用しています。
 
@@ -150,7 +206,7 @@ with self.lock:
 
 これにより、通信スレッドとDashboard側から同時にデータへアクセスする場合の競合を防止しています。
 
-### 7. Real-time Dashboard
+### 11. Real-time Dashboard
 
 Streamlitを利用して監視データをリアルタイム表示します。Dashboardでは以下を確認できます。
 
@@ -158,7 +214,8 @@ Streamlitを利用して監視データをリアルタイム表示します。Da
 - 現在値・平均値(直近最大300件)・ステータス(WARNING: 70%以上 / CRITICAL: 90%以上)
 - 時系列グラフ・ネットワークグラフ
 - プロセスランキング
-- 過去ログ・アラート履歴(アラート履歴は`logs/alert_log.csv`を読み込んで表示しますが、このファイルを生成する処理は未実装のため、現状はアラートが記録されません)
+- 過去ログ
+- アラート履歴(各項目の現在のレベル、アラート件数、新しい順の一覧)
 
 ライブ表示は10秒ごとに自動更新されます。
 
@@ -183,10 +240,11 @@ C System Monitor Ver.4
 │   ├─ screenshot-graphs.png
 │   └─ screenshot-process-chart.png
 │
-├─ logs/
+├─ logs/                       (C側が起動時に自動作成)
 │   ├─ system_monitor.csv      (C側が追記)
 │   ├─ process_ranking.csv     (C側が追記)
-│   └─ alert_log.csv           (読み込みのみ・生成処理は未実装)
+│   ├─ error.log               (C側が追記)
+│   └─ alert_log.csv           (C側が追記)
 │
 ├─ python/
 │   ├─ dashboard.py
@@ -208,10 +266,10 @@ C System Monitor Ver.4
 |---|---|
 | C | System monitoring core |
 | Win32 API | Windows system information |
-| Winsock2 | TCP communication |
+| Winsock2 | TCP communication (`select()`による多重化) |
 | PSAPI | Process memory information |
 | Toolhelp32 | Process enumeration |
-| IP Helper API | Network statistics |
+| IP Helper API | Network statistics (`GetIfTable`) |
 | GCC / MinGW | Compilation |
 
 ### Python
@@ -229,23 +287,35 @@ C System Monitor Ver.4
 
 ## 📁 Log Data
 
-システム監視データはCSVとして保存されます(C側が追記。`logs/`フォルダは事前に作成が必要です)。
+システム監視データはCSVとして保存されます(C側が追記。`logs/`フォルダは起動時に自動作成されます)。
 
-**`logs/system_monitor.csv`**
+**`logs/system_monitor.csv`**(計測ごとに1行)
 
 ```text
 timestamp,cpu_usage,memory_usage,disk_usage,network_rx_kbps,network_tx_kbps
 ```
 
-**`logs/process_ranking.csv`**
+**`logs/process_ranking.csv`**(計測5回に1回、TOP 10の10行)
 
 ```text
 timestamp,rank,pid,process_name,memory_mb
 ```
 
+**`logs/error.log`**(C側のエラー履歴)
+
+```text
+[2026-09-01 12:00:00] Failed to get disk information.
+```
+
 **`logs/alert_log.csv`**
 
-Dashboardが読み込む想定のログですが、現時点ではこのファイルを生成する処理は未実装です(Future Improvementsの「アラート自動生成」で対応予定)。
+(レベルが変わったときに1行)
+
+```text
+timestamp,metric,level,previous_level,value
+2026-09-01 12:00:00,CPU,WARNING,NORMAL,73.52
+2026-09-01 12:03:20,CPU,NORMAL,WARNING,58.10
+```
 
 ---
 
@@ -255,7 +325,7 @@ Dashboardが読み込む想定のログですが、現時点ではこのファ�
 
 - Windows 10 / 11
 - Python 3.x
-- GCC / MinGW
+- GCC / MinGW(MinGW・MinGW-w64のどちらでもビルドできます)
 - Streamlit
 
 ### 1. Clone
@@ -273,10 +343,10 @@ pip install streamlit pandas plotly
 
 ## 🔨 Build C Program
 
-プロジェクトルートで、出力先とログ用のフォルダを作成します(初回のみ)。
+プロジェクトルートで、出力先のフォルダを作成します(初回のみ。`logs/`は実行時に自動作成されます)。
 
 ```powershell
-New-Item -ItemType Directory -Force build, logs
+New-Item -ItemType Directory -Force build
 ```
 
 続けて、以下を実行します。
@@ -293,7 +363,7 @@ gcc src/main.c -o build/monitor.exe -lpsapi -lws2_32 -liphlpapi
 .\build\monitor.exe
 ```
 
-C側がTCP Server(`127.0.0.1:5000`)として起動します。
+C側がTCP Server(既定は`127.0.0.1:5000`)として起動し、すぐに計測とCSV記録を始めます。停止するときは`Ctrl+C`を押します。
 
 **Terminal 2 — Streamlit Dashboard**
 
@@ -304,8 +374,6 @@ streamlit run python\dashboard.py
 ブラウザからDashboardへアクセスします。
 
 どちらもプロジェクトルートで実行してください(`logs/`を相対パスで参照するため)。
-
-> C側はDashboardが接続している間だけ計測を行うため、`monitor.exe`を起動しただけではCSVは記録されません。
 
 ---
 
@@ -328,7 +396,7 @@ C System Core → CSV Logging (logs/*.csv) → Streamlit
   → Historical Logs / Process Ranking / Alert History
 ```
 
-計測値はTCP送信に成功した後にCSVへ追記されます(送信に失敗した回はCSVに記録されません)。
+計測値はTCP送信の成否に関係なく、毎回CSVへ追記されます。Dashboardが接続していない間の履歴も残ります。
 
 ---
 
@@ -350,6 +418,12 @@ C System Core ↕ Network Interface ↕ Python Application
 
 という疎結合な構成にしています。ライブ表示の部分は、将来的にC側とPython側を別PCで動作させることも可能な設計です(ただしプロセスランキング・過去ログ・アラート履歴はCSVを直接読み込むため、現状は同一マシン・同一フォルダ構成が前提です)。
 
+### Why select() instead of threads?
+
+計測ループの待ち時間を`select()`のタイムアウトとして使うことで、スレッドを増やさずに「一定間隔の計測」と「接続の受け付け・切断検知」を両立しています。共有データの排他制御が不要になり、構造をシンプルに保てます。
+
+計測は前回の予定時刻を基準にした固定間隔で行うため、処理時間が積み重なって周期がずれていくことがありません。
+
 ### Why NDJSON?
 
 リアルタイム監視ではデータが継続的に発生するため、1レコードを1行のJSONとして送信できるNDJSONを採用しています。ストリーム処理との相性が良く、受信側でも逐次処理できます。
@@ -360,28 +434,31 @@ C System Core ↕ Network Interface ↕ Python Application
 
 以下のようなケースを考慮しています。
 
-- TCP接続失敗・TCP切断
-- Dashboard再起動
-- JSON Decode Error
-- 不正なデータ
-- プロセスへのアクセス失敗
-- TCP送信データの部分送信
-
-特にTCP通信では`send_all()`を実装し、送信データが一部しか送信されないケースに対応しています。
+- TCP接続失敗・TCP切断(`recv()`による即時検知)
+- Dashboard再起動(計測は継続し、再接続で配信再開)
+- 受信を止めたクライアント(送信タイムアウトで切断)
+- 接続数の上限超過(新しい接続を拒否してログに記録)
+- JSON Decode Error・不正なデータ(Python側)
+- プロセスへのアクセス失敗(スキップして件数を表示)
+- 計測値の読み取り失敗(その回をスキップしてログに記録)
+- 環境変数の不正な値(既定値で起動してログに記録)
+- TCP送信データの部分送信(`send_all()`)
 
 ## 🛡️ Security Notes
 
-現状、TCP通信には認証・暗号化がありません。`127.0.0.1:5000`にアクセスできる相手であれば誰でもデータを受信できる、ローカル環境での利用を前提とした設計です。リモートPC監視(Future Improvementsに記載)に発展させる場合は、認証機構の追加が必須になります。
+現状、TCP通信には認証・暗号化がありません。待ち受けアドレス(既定は`127.0.0.1`)に接続できる相手であれば誰でもデータを受信できる、ローカル環境での利用を前提とした設計です。`MONITOR_HOST`を`0.0.0.0`などにすると外部から接続できるようになるため、リモートPC監視(Future Improvementsに記載)に発展させる場合は、認証機構の追加が必須になります。
 
 ## ⚠️ Known Limitations
 
-開発中のコードレビューを通じて、以下の点を認識しています。今後の改善候補です。
+コードレビューを通じて、以下の点を認識しています。今後の改善候補です。
 
-- **接続中のみ計測する構造**: 計測ループが`accept()`の内側にあるため、Dashboardが接続していない間はC側は計測もCSV記録も行いません。常時監視や履歴の蓄積を行う場合は、計測とTCP送信の分離が必要です
-- **シングルスレッド・1クライアント前提**: 接続中は`accept()`に戻らず、計測ループ(CPU算出の`Sleep(1000)`と計測間隔の`Sleep(10000)`を含む)の中で処理し続けます。そのため接続中は別のクライアントを受け付けられず、切断の検知も次回の送信失敗時になります。複数クライアント対応(Future Improvements)を行う場合は、スレッド化や`select()`等による非同期化が必要です
-- **プロセス名のCSVエスケープ未対応**: `process_ranking.csv`へプロセス名を`fprintf`でそのまま書き出しているため、プロセス名に`,`や`"`が含まれるとCSVの列がずれる可能性があります。なお、プロセス名はTCP(NDJSON)では送信していないため、JSONへの影響はありません
-- **ホスト・ポート番号・閾値などのハードコード**: `127.0.0.1`・`5000`番ポートがC・Python両方にコード直書きされています。また、計測間隔(C側の`#define`)やWARNING / CRITICAL閾値(Dashboard側の70% / 90%)も固定です。別PCで動かす際や閾値を調整する際は、設定ファイルまたは環境変数への切り出しが必要です
-- **エラーログがコンソール出力のみ**: C側は`fprintf(stderr, ...)`、Python側は`print`などでコンソールに出すだけのため、後から発生履歴を振り返るのが難しい状態です。`logging`モジュール等への置き換えを検討しています
+- **Python側の設定がハードコード**: C側はホスト・ポート・計測間隔を環境変数で変更できますが、Python側の接続先(`127.0.0.1:5000`)とライブ表示の更新間隔(10秒)はコードに直書きされています。また、WARNING / CRITICALのしきい値はC側とPython側の両方に定数として書かれていて、変えるときは両方を直す必要があります
+- **プロセスランキング中は通信処理が止まる**: シングルスレッドのため、プロセス一覧の取得中(通常は一瞬)は接続の受け付けが少し遅れます。送信も同じスレッドで行うため、送信タイムアウト(3秒)に達するクライアントがいると、その分だけ計測が遅れます
+- **アラートの状態は再起動で初期化**: `monitor.exe`を再起動するとレベルはNORMALから数え直すため、高負荷のまま再起動すると同じWARNINGがもう一度記録されます
+- **ネットワーク量の二重計上の可能性**: 仮想スイッチ(Hyper-Vなど)を使っている環境では、物理アダプタと仮想アダプタの両方で同じ通信が数えられる場合があります
+- **プロセス名の文字コード**: プロセス名はANSI版のAPI(`PROCESSENTRY32`)で取得しているため、日本語以外の非ASCII文字を含む名前は文字化けする場合があります
+- **ディスクはCドライブのみ**: 監視対象のドライブは`C:\`に固定です
+- **Python側のエラーログ**: Python側は`print`などでコンソールに出すだけのため、`logging`モジュールへの置き換えを検討しています
 
 ---
 
@@ -390,11 +467,11 @@ C System Core ↕ Network Interface ↕ Python Application
 システム監視処理による負荷を抑えるため、一定間隔で監視処理を実行しています。また、プロセスランキングについては毎回すべてのプロセス情報を取得するのではなく、一定間隔で実行する設計としています。
 
 ```text
-通常監視        → 10秒間隔(CPU算出に各回1秒かかるため、実質約11秒周期)
-Process Ranking → 計測5回に1回(約55秒ごと)
+通常監視        → 10秒間隔(固定周期。CPU計測のための待ち時間なし)
+Process Ranking → 計測5回に1回(約50秒ごと)
 ```
 
-間隔は`main.c`冒頭の`MONITOR_INTERVAL_MS`・`PROCESS_RANKING_INTERVAL`で変更できます。
+計測間隔は環境変数`MONITOR_INTERVAL_MS`で、ランキングの頻度は`main.c`冒頭の`PROCESS_RANKING_INTERVAL`で変更できます。
 
 ---
 
@@ -402,16 +479,16 @@ Process Ranking → 計測5回に1回(約55秒ごと)
 
 今後の拡張候補:
 
-- [ ] アラート自動生成
-- [ ] CPU / Memory閾値設定
+- [x] アラート自動生成(しきい値超え・回復をCSVに記録)
+- [ ] しきい値の設定ファイル化(現状はC・Pythonの定数)
 - [ ] プロセス終了・監視機能
-- [ ] 設定ファイル対応
+- [ ] 設定ファイル対応(C側は環境変数で一部対応済み)
 - [ ] Windows Service化
 - [ ] リモートPC監視
-- [ ] 複数クライアント対応
+- [x] 複数クライアント対応(`select()`で最大8クライアント)
 - [ ] データベース保存
 - [ ] Docker環境対応
-- [ ] ユーザー認証(現状は認証なしのローカル通信が前提。詳細はKnown Limitations参照)
+- [ ] ユーザー認証(現状は認証なしのローカル通信が前提。詳細はSecurity Notes参照)
 - [ ] Web API化
 - [ ] テストコード追加
 
@@ -421,7 +498,7 @@ Process Ranking → 計測5回に1回(約55秒ごと)
 
 このプロジェクトでは、以下の技術を実践的に学習・実装することを目的としています。
 
-**Low Level**: C言語、Windows API、プロセス管理、メモリ管理、ソケット通信、TCP/IP
+**Low Level**: C言語、Windows API、プロセス管理、メモリ管理、ソケット通信、TCP/IP、I/O多重化(`select()`)
 
 **Backend / Data**: Python、Socket、JSON / NDJSON、Pandas、CSV、Threading、データ処理
 

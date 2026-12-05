@@ -27,6 +27,23 @@ ALERT_LOG = "logs/alert_log.csv"
 
 
 # ============================================================
+# Thresholds
+# Keep these in sync with ALERT_*_THRESHOLD in src/main.c.
+# ============================================================
+
+WARNING_THRESHOLD = 70.0
+CRITICAL_THRESHOLD = 90.0
+
+ALERT_COLUMNS = [
+    "timestamp",
+    "metric",
+    "level",
+    "previous_level",
+    "value"
+]
+
+
+# ============================================================
 # Live Monitor
 # ============================================================
 
@@ -49,7 +66,7 @@ live_monitor = get_live_monitor()
 # Utility functions
 # ============================================================
 
-def get_status(value, warning=70.0, critical=90.0):
+def get_status(value, warning=WARNING_THRESHOLD, critical=CRITICAL_THRESHOLD):
 
     if value >= critical:
         return "CRITICAL"
@@ -207,17 +224,51 @@ def load_process_log():
 def load_alert_log():
 
     if not os.path.exists(ALERT_LOG):
-        return pd.DataFrame()
+        return pd.DataFrame(columns=ALERT_COLUMNS)
 
     try:
 
-        return pd.read_csv(
+        df = pd.read_csv(
             ALERT_LOG
         )
 
-    except Exception:
+        missing = [c for c in ALERT_COLUMNS if c not in df.columns]
 
-        return pd.DataFrame()
+        if missing:
+
+            st.warning(
+                f"Alert log is missing columns: {', '.join(missing)}"
+            )
+
+            return pd.DataFrame(columns=ALERT_COLUMNS)
+
+        df["timestamp"] = pd.to_datetime(
+            df["timestamp"],
+            errors="coerce"
+        )
+
+        df["value"] = pd.to_numeric(
+            df["value"],
+            errors="coerce"
+        )
+
+        df = df.dropna(
+            subset=["timestamp"]
+        )
+
+        # Newest first.
+        return df.sort_values(
+            "timestamp",
+            ascending=False
+        )
+
+    except Exception as e:
+
+        st.warning(
+            f"Failed to read alert log: {e}"
+        )
+
+        return pd.DataFrame(columns=ALERT_COLUMNS)
 
 
 # ============================================================
@@ -259,7 +310,8 @@ def live_monitor_section():
 
         st.info(
             "Make sure monitor.exe is running "
-            "and listening on 127.0.0.1:5000."
+            "and listening on 127.0.0.1:5000. "
+            "The first measurement arrives about 1 second after monitor.exe starts."
         )
 
         return
@@ -761,17 +813,66 @@ st.subheader(
 alert_df = load_alert_log()
 
 
+st.caption(
+    f"Recorded by monitor.exe when CPU / Memory / Disk crosses "
+    f"WARNING ({WARNING_THRESHOLD:.0f}%) or CRITICAL ({CRITICAL_THRESHOLD:.0f}%), "
+    f"and when it recovers."
+)
+
 if alert_df.empty:
 
     st.success(
-        "No alert history available."
+        "No alerts recorded."
     )
 
 else:
 
+    # Latest level of each metric = most recent row per metric.
+    current_levels = alert_df.drop_duplicates(
+        subset="metric",
+        keep="first"
+    ).set_index("metric")["level"]
+
+    alert_columns = st.columns(4)
+
+    for column, metric in zip(alert_columns[:3], ["CPU", "Memory", "Disk"]):
+
+        level = current_levels.get(metric, "NORMAL")
+
+        with column:
+
+            st.metric(
+                f"{metric} (current)",
+                f"{status_icon(level)} {level}"
+            )
+
+    with alert_columns[3]:
+
+        st.metric(
+            "Alerts recorded",
+            len(alert_df)
+        )
+
+    display_alert_df = alert_df.head(100).copy()
+
+    display_alert_df["level"] = display_alert_df["level"].map(
+        lambda level: f"{status_icon(level)} {level}"
+    )
+
+    display_alert_df = display_alert_df.rename(
+        columns={
+            "timestamp": "Timestamp",
+            "metric": "Metric",
+            "level": "Level",
+            "previous_level": "Previous",
+            "value": "Value (%)"
+        }
+    )
+
     st.dataframe(
-        alert_df.tail(100),
-        use_container_width=True
+        display_alert_df,
+        use_container_width=True,
+        hide_index=True
     )
 
 
