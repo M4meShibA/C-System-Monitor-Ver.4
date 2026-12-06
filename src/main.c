@@ -1,30 +1,30 @@
 /*
  * C System Monitor Ver.4
  *
- * Measures Windows system resources at a fixed interval and
- *   - appends them to CSV files under logs/
- *   - records an alert when CPU / Memory / Disk crosses 70% / 90%
- *   - streams them as NDJSON to every connected TCP client
+ * Windows のシステムリソースを、決まった間隔で計測して、
+ *   - logs/ の CSV に追記する
+ *   - CPU / メモリ / ディスクが 70% / 90% を超えたら、アラートを記録する
+ *   - つながっている全クライアントに、NDJSON(1行1JSON)で送る
  *
- * Measurement runs continuously, whether or not a client is connected.
- * Networking is handled in a single thread with select(), so several
- * clients can connect, and disconnects are noticed immediately.
+ * 計測は、クライアントがつながっていなくても、ずっと続ける。
+ * 通信は、1つのスレッドの中で select() を使って見張るので、
+ * 複数のクライアントがつなげて、切断にもすぐ気づける。
  *
- * Build (from project root):
+ * ビルド(プロジェクトのフォルダで):
  *   gcc src/main.c -o build/monitor.exe -lpsapi -lws2_32 -liphlpapi
  *
- * Run (from project root):
+ * 実行(プロジェクトのフォルダで):
  *   .\build\monitor.exe
  *
- * Optional environment variables:
- *   MONITOR_HOST         bind address        (default 127.0.0.1)
- *   MONITOR_PORT         TCP port            (default 5000)
- *   MONITOR_INTERVAL_MS  measurement period  (default 10000, min 1000)
+ * 環境変数(なくてもよい):
+ *   MONITOR_HOST         待ち受けるアドレス  (既定 127.0.0.1)
+ *   MONITOR_PORT         TCP のポート番号    (既定 5000)
+ *   MONITOR_INTERVAL_MS  計測の間隔(ミリ秒) (既定 10000、最小 1000)
  */
 
 /*
- * Only APIs declared by both old MinGW and MinGW-w64 headers are used,
- * so the same build command works on either toolchain.
+ * 古い MinGW と MinGW-w64 の、どちらのヘッダにもある API だけを使う。
+ * そうすれば、どちらのコンパイラでも、同じコマンドでビルドできる。
  */
 #define WIN32_LEAN_AND_MEAN
 
@@ -39,13 +39,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Vista+ access right; some older MinGW headers do not define it. */
+/* Vista 以降の権限。古い MinGW のヘッダには、定義がないことがあるので、自分で定義する。 */
 #ifndef PROCESS_QUERY_LIMITED_INFORMATION
 #define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
 #endif
 
 
-/* ---------- Settings ---------- */
+/* ---------- 設定 ---------- */
 
 #define DEFAULT_HOST                "127.0.0.1"
 #define DEFAULT_PORT                5000
@@ -53,16 +53,16 @@
 #define MIN_INTERVAL_MS             1000
 #define MAX_INTERVAL_MS             3600000
 
-#define FIRST_MEASUREMENT_DELAY_MS  1000   /* CPU usage needs two samples */
-#define PROCESS_RANKING_INTERVAL    5      /* every N measurements */
+#define FIRST_MEASUREMENT_DELAY_MS  1000   /* CPU 使用率には、2回の計測が必要 */
+#define PROCESS_RANKING_INTERVAL    5      /* 計測 N 回に 1 回 */
 #define RANKING_TOP_N               10
 #define MAX_PROCESSES               1024
 
 #define MAX_INTERFACES              64
 
 #define MAX_CLIENTS                 8
-#define SEND_TIMEOUT_MS             3000   /* a stalled client is dropped */
-#define MAX_WAIT_SLICE_MS           500    /* keeps Ctrl+C responsive */
+#define SEND_TIMEOUT_MS             3000   /* 受け取らない相手は、あきらめて切る */
+#define MAX_WAIT_SLICE_MS           500    /* Ctrl+C に、すぐ気づくため */
 
 #define LOG_DIR                     "logs"
 #define SYSTEM_LOG_PATH             LOG_DIR "/system_monitor.csv"
@@ -70,10 +70,10 @@
 #define ERROR_LOG_PATH              LOG_DIR "/error.log"
 #define ALERT_LOG_PATH              LOG_DIR "/alert_log.csv"
 
-/* Keep these in sync with WARNING_THRESHOLD / CRITICAL_THRESHOLD in dashboard.py. */
+/* dashboard.py の WARNING_THRESHOLD / CRITICAL_THRESHOLD と、同じ値にしておく。 */
 #define ALERT_WARNING_THRESHOLD     70.0
 #define ALERT_CRITICAL_THRESHOLD    90.0
-#define ALERT_HYSTERESIS            5.0    /* recover only when this far below */
+#define ALERT_HYSTERESIS            5.0    /* ここまで下がったら、戻る */
 
 #define SYSTEM_LOG_HEADER \
     "timestamp,cpu_usage,memory_usage,disk_usage,network_rx_kbps,network_tx_kbps"
@@ -83,7 +83,7 @@
     "timestamp,metric,level,previous_level,value"
 
 
-/* ---------- Types ---------- */
+/* ---------- 型 ---------- */
 
 typedef struct
 {
@@ -92,7 +92,7 @@ typedef struct
     DWORD interval_ms;
 } Config;
 
-/* Raw counters taken at one moment. Usage values are derived from two samples. */
+/* ある瞬間の、生のカウンタ。使用率は、2回分の差から出す。 */
 typedef struct
 {
     ULONGLONG tick_ms;
@@ -113,7 +113,7 @@ typedef struct
     double cpu_usage;
     double memory_usage;
     double disk_usage;
-    double network_rx_kbps;   /* unit: KB/s (name kept for compatibility) */
+    double network_rx_kbps;   /* 単位は KB/s(名前は、互換性のためそのまま) */
     double network_tx_kbps;
 } Metrics;
 
@@ -131,7 +131,7 @@ typedef enum
     LEVEL_CRITICAL = 2
 } AlertLevel;
 
-/* Current alert level of each metric, kept between measurements. */
+/* 項目ごとの、今のアラートのレベル。計測と計測の間も、覚えておく。 */
 typedef struct
 {
     AlertLevel cpu;
@@ -143,7 +143,7 @@ typedef struct
 static volatile LONG g_running = 1;
 
 
-/* ---------- Utilities ---------- */
+/* ---------- 便利な関数 ---------- */
 
 static void format_timestamp(char *buffer, size_t size)
 {
@@ -160,8 +160,8 @@ static void format_timestamp(char *buffer, size_t size)
 }
 
 /*
- * Print an error to stderr and append it to logs/error.log
- * so that problems can be reviewed later.
+ * エラーを画面(stderr)に出し、logs/error.log にも追記する。
+ * 画面だけだと消えてしまうので、あとから振り返れるようにする。
  */
 static void log_error(const char *format, ...)
 {
@@ -213,12 +213,13 @@ static BOOL WINAPI console_ctrl_handler(DWORD control_type)
     }
 }
 
-/* Parse a whole decimal string. Returns 1 only if it is in [min, max]. */
+/* 文字列全体を、10進の数字として読む。min 以上 max 以下のときだけ 1 を返す。 */
 static int parse_long(const char *text, long min, long max, long *out)
 {
     char *end = NULL;
     long value = strtol(text, &end, 10);
 
+    /* end は、数字として読めた部分の、次の位置。文字が残っていたら失敗。 */
     if (end == text || *end != '\0' || value < min || value > max)
     {
         return 0;
@@ -273,12 +274,12 @@ static void load_config(Config *config)
 }
 
 
-/* ---------- System metrics ---------- */
+/* ---------- システムの計測 ---------- */
 
 /*
- * Milliseconds from a monotonic clock (not affected by clock changes).
- * QueryPerformanceCounter() is used because GetTickCount64() is missing
- * from some older MinGW headers, and GetTickCount() wraps after 49.7 days.
+ * 戻らない時計(時刻を直しても影響を受けない)の、ミリ秒。
+ * GetTickCount64() は古い MinGW のヘッダにないことがあり、
+ * GetTickCount() は 49.7 日で一周するので、QueryPerformanceCounter() を使う。
  */
 static ULONGLONG monotonic_ms(void)
 {
@@ -306,8 +307,8 @@ static ULONGLONG filetime_to_u64(FILETIME ft)
 }
 
 /*
- * CPU usage between two samples.
- * Note: kernel time returned by GetSystemTimes() already includes idle time.
+ * 2回の計測の間の、CPU 使用率。
+ * 注意: GetSystemTimes() の kernel の時間には、idle の時間が、すでに含まれている。
  */
 static double calculate_cpu_usage(const Sample *previous, const Sample *current)
 {
@@ -324,7 +325,7 @@ static double calculate_cpu_usage(const Sample *previous, const Sample *current)
     return (double)(total - idle) / (double)total * 100.0;
 }
 
-/* Physical memory usage in percent, or -1.0 on failure. */
+/* 物理メモリの使用率(%)。失敗したら -1.0。 */
 static double get_memory_usage(void)
 {
     MEMORYSTATUSEX status;
@@ -342,7 +343,7 @@ static double get_memory_usage(void)
          / (double)status.ullTotalPhys * 100.0;
 }
 
-/* C: drive usage in percent, or -1.0 on failure. */
+/* C ドライブの使用率(%)。失敗したら -1.0。 */
 static double get_disk_usage(void)
 {
     ULARGE_INTEGER free_bytes_available;
@@ -362,15 +363,14 @@ static double get_disk_usage(void)
 }
 
 /*
- * Total RX/TX bytes of operational, non-loopback interfaces,
- * returned as 64-bit running totals.
+ * 動いているネットワークの口(ループバック以外)の、受信・送信バイト数の合計を、
+ * 64 ビットの「積み上げた合計」として返す。
  *
- * GetIfTable() counters are 32-bit and wrap around at 4 GB. To avoid a
- * jump in the graph, the previous counter of each interface is kept and
- * only the difference is added to a 64-bit total. Unsigned DWORD
- * subtraction gives the correct difference even across one wrap
- * (fine unless an interface moves more than 4 GB in one interval).
- * An interface seen for the first time contributes 0.
+ * GetIfTable() のカウンタは 32 ビットで、4GB で 0 に戻る(一周する)。
+ * そのまま使うとグラフが飛ぶので、口ごとに前回の値を覚えておき、
+ * 差分だけを 64 ビットの合計に足す。DWORD どうしの引き算なら、
+ * 一周しても正しい差分になる(1回の間に 4GB 以上通信しない限り)。
+ * 初めて見た口は、前回の値がないので、0 として扱う。
  */
 typedef struct
 {
@@ -381,6 +381,7 @@ typedef struct
 
 static int get_network_bytes(ULONGLONG *rx_bytes, ULONGLONG *tx_bytes)
 {
+    /* static: 関数が終わっても、前回の値を覚えておく。 */
     static InterfaceCounter previous[MAX_INTERFACES];
     static int previous_count = 0;
     static ULONGLONG total_rx = 0;
@@ -417,6 +418,7 @@ static int get_network_bytes(ULONGLONG *rx_bytes, ULONGLONG *tx_bytes)
     {
         const MIB_IFROW *row = &table->table[i];
 
+        /* ループバック(自分自身との通信)と、止まっている口は、数えない。 */
         if (row->dwType == MIB_IF_TYPE_LOOPBACK ||
             row->dwOperStatus != MIB_IF_OPER_STATUS_OPERATIONAL)
         {
@@ -433,6 +435,7 @@ static int get_network_bytes(ULONGLONG *rx_bytes, ULONGLONG *tx_bytes)
         now->in_octets = row->dwInOctets;
         now->out_octets = row->dwOutOctets;
 
+        /* 前回も見た口だけ、差分を足す。DWORD どうしの引き算なので、一周しても正しい。 */
         for (int j = 0; j < previous_count; j++)
         {
             if (previous[j].index == now->index)
@@ -446,7 +449,7 @@ static int get_network_bytes(ULONGLONG *rx_bytes, ULONGLONG *tx_bytes)
 
     free(table);
 
-    /* Interfaces that went down are dropped; if they come back they start fresh. */
+    /* 止まった口は、ここで忘れる。戻ってきたら、初めて見た口として扱う。 */
     memcpy(previous, current, sizeof(InterfaceCounter) * (size_t)current_count);
     previous_count = current_count;
 
@@ -494,8 +497,8 @@ static double bytes_to_kbps(ULONGLONG previous, ULONGLONG current,
 }
 
 /*
- * Take a new sample and compute metrics against the previous one.
- * The previous sample is replaced either way.
+ * 新しく計測して、前回の計測との差から、使用率などを出す。
+ * 成功しても失敗しても、前回の計測は、今回のものに入れ替える。
  */
 static int collect_metrics(Sample *previous, Metrics *metrics)
 {
@@ -539,7 +542,7 @@ static int collect_metrics(Sample *previous, Metrics *metrics)
 
 /* ---------- CSV ---------- */
 
-/* Open a CSV for appending and write the header if the file is new. */
+/* CSV を追記で開く。新しいファイル(中身が空)なら、先にヘッダを書く。 */
 static FILE *open_csv(const char *path, const char *header)
 {
     FILE *file = fopen(path, "a");
@@ -561,11 +564,12 @@ static FILE *open_csv(const char *path, const char *header)
 }
 
 /*
- * Write one CSV field (RFC 4180).
- * Values containing , " CR or LF are quoted, and " is doubled.
+ * CSV の 1 マスを書く(RFC 4180 という決まりに従う)。
+ * , " 改行 のどれかを含むときは、全体を " で囲み、中の " は 2 つ重ねる。
  */
 static void write_csv_field(FILE *file, const char *value)
 {
+    /* 特別な文字がなければ、囲まずに、そのまま書く。 */
     if (strpbrk(value, ",\"\r\n") == NULL)
     {
         fputs(value, file);
@@ -576,6 +580,7 @@ static void write_csv_field(FILE *file, const char *value)
 
     for (const char *p = value; *p != '\0'; p++)
     {
+        /* " は、2 つ重ねて書く(CSV の決まり)。 */
         if (*p == '"')
         {
             fputc('"', file);
@@ -611,7 +616,7 @@ static void log_system_metrics(const Metrics *m)
 }
 
 
-/* ---------- Alerts ---------- */
+/* ---------- アラート ---------- */
 
 static const char *level_name(AlertLevel level)
 {
@@ -624,14 +629,15 @@ static const char *level_name(AlertLevel level)
 }
 
 /*
- * Decide the new alert level of one metric.
+ * 1 つの項目の、新しいアラートのレベルを決める。
  *
- * Going up happens immediately. Going down needs the value to drop
- * ALERT_HYSTERESIS points below the current level's threshold, so a value
- * hovering around 70% does not produce an alert every measurement.
+ * 上がるときは、すぐ上げる。戻るときは、今のレベルのしきい値より
+ * ALERT_HYSTERESIS だけ下がるまで待つ。そうすれば、70% のあたりを
+ * 行ったり来たりしても、計測のたびにアラートが出ない。
  */
 static AlertLevel evaluate_level(double value, AlertLevel current)
 {
+    /* まず、しきい値だけでレベルを決める(raw)。 */
     AlertLevel raw = LEVEL_NORMAL;
 
     if (value >= ALERT_CRITICAL_THRESHOLD)
@@ -643,11 +649,13 @@ static AlertLevel evaluate_level(double value, AlertLevel current)
         raw = LEVEL_WARNING;
     }
 
+    /* 上がるとき(と、変わらないとき)は、そのまま返す。 */
     if (raw >= current)
     {
         return raw;
     }
 
+    /* 戻るとき: しきい値より ALERT_HYSTERESIS 下がるまでは、今のレベルのまま。 */
     double threshold = (current == LEVEL_CRITICAL)
                      ? ALERT_CRITICAL_THRESHOLD
                      : ALERT_WARNING_THRESHOLD;
@@ -660,12 +668,13 @@ static AlertLevel evaluate_level(double value, AlertLevel current)
     return raw;
 }
 
-/* Record an alert only when the level changes (including recovery). */
+/* レベルが変わったときだけ、アラートを記録する(戻ったときも記録する)。 */
 static void check_metric_alert(const char *timestamp, const char *metric,
                                double value, AlertLevel *level)
 {
     AlertLevel next = evaluate_level(value, *level);
 
+    /* 変わっていなければ、何もしない(同じ行を、何度も書かない)。 */
     if (next == *level)
     {
         return;
@@ -694,7 +703,7 @@ static void check_alerts(const Metrics *m, AlertState *state)
 }
 
 
-/* ---------- Process ranking ---------- */
+/* ---------- プロセスのランキング ---------- */
 
 static int compare_memory_desc(const void *a, const void *b)
 {
@@ -707,9 +716,9 @@ static int compare_memory_desc(const void *a, const void *b)
 }
 
 /*
- * Open a process with the minimum rights needed for GetProcessMemoryInfo().
- * PROCESS_QUERY_LIMITED_INFORMATION is allowed for more processes than
- * PROCESS_QUERY_INFORMATION, so fewer processes are skipped.
+ * GetProcessMemoryInfo() に必要な、いちばん弱い権限で、プロセスを開く。
+ * PROCESS_QUERY_LIMITED_INFORMATION の方が、開けるプロセスが多いので、
+ * スキップされるプロセスが減る。
  */
 static HANDLE open_process_for_memory_info(DWORD pid)
 {
@@ -725,12 +734,12 @@ static HANDLE open_process_for_memory_info(DWORD pid)
 }
 
 /*
- * Collect processes, sort by working set size,
- * print the top N, and append them to CSV.
+ * プロセスを集めて、ワーキングセット(使っているメモリ)の大きい順に並べ、
+ * 上位 N 件を画面に出して、CSV に追記する。
  */
 static void update_process_ranking(const char *timestamp)
 {
-    /* static: about 280 KB, too large to keep on the stack */
+    /* static: 約 280KB あり、スタックに置くには大きすぎる */
     static ProcessInfo processes[MAX_PROCESSES];
 
     PROCESSENTRY32 entry;
@@ -760,7 +769,7 @@ static void update_process_ranking(const char *timestamp)
     {
         if (entry.th32ProcessID == 0)
         {
-            continue;   /* System Idle Process */
+            continue;   /* System Idle Process(本物のプロセスではない) */
         }
 
         if (count >= MAX_PROCESSES)
@@ -844,15 +853,17 @@ static void update_process_ranking(const char *timestamp)
 
 /* ---------- TCP ---------- */
 
-/* Send the whole buffer even when send() transmits only part of it. */
+/* send() が一部しか送らなくても、データを最後まで送り切る。 */
 static int send_all(SOCKET socket, const char *data, int length)
 {
     int total_sent = 0;
 
+    /* send() は、渡した量より少なく送ることがある。だから、残りがなくなるまで繰り返す。 */
     while (total_sent < length)
     {
         int sent = send(socket, data + total_sent, length - total_sent, 0);
 
+        /* 失敗(SOCKET_ERROR)と、もう送れない(0)は、続けても意味がないので、あきらめる。 */
         if (sent == SOCKET_ERROR || sent == 0)
         {
             return 0;
@@ -930,8 +941,8 @@ static void close_client(SOCKET clients[], int index, const char *reason)
 }
 
 /*
- * Accept a new client. The latest measurement (if any) is sent
- * right away so the dashboard does not wait for the next cycle.
+ * 新しいクライアントを受け付ける。直近の計測値があれば、すぐに送る。
+ * そうすれば、Dashboard は、次の計測まで待たずに表示できる。
  */
 static void accept_client(SOCKET server, SOCKET clients[], const char *latest)
 {
@@ -947,6 +958,7 @@ static void accept_client(SOCKET server, SOCKET clients[], const char *latest)
         return;
     }
 
+    /* いちばん小さい番号の、空きマスを探す。 */
     for (int i = 0; i < MAX_CLIENTS; i++)
     {
         if (clients[i] == INVALID_SOCKET)
@@ -963,7 +975,7 @@ static void accept_client(SOCKET server, SOCKET clients[], const char *latest)
         return;
     }
 
-    /* A client that stops reading must not block the measurement loop. */
+    /* 受け取らなくなった相手のせいで、計測のループを止めてはいけない。 */
     DWORD timeout = SEND_TIMEOUT_MS;
     setsockopt(client, SOL_SOCKET, SO_SNDTIMEO,
                (const char *)&timeout, sizeof(timeout));
@@ -985,6 +997,7 @@ static void broadcast(SOCKET clients[], const char *message)
 {
     int length = (int)strlen(message);
 
+    /* 送れなかったクライアントだけ閉じて、ほかへの送信は続ける。 */
     for (int i = 0; i < MAX_CLIENTS; i++)
     {
         if (clients[i] != INVALID_SOCKET &&
@@ -996,9 +1009,9 @@ static void broadcast(SOCKET clients[], const char *message)
 }
 
 /*
- * Wait up to timeout_ms for network events:
- *   - new connections on the server socket
- *   - disconnects (recv() returns 0) on client sockets
+ * 最大 timeout_ms のあいだ、通信の出来事を待つ。
+ *   - サーバーの SOCKET に来た、新しい接続
+ *   - クライアントの SOCKET の、切断(recv() が 0 を返す)
  */
 static void wait_for_network_events(SOCKET server, SOCKET clients[],
                                     DWORD timeout_ms, const char *latest)
@@ -1006,6 +1019,7 @@ static void wait_for_network_events(SOCKET server, SOCKET clients[],
     fd_set read_set;
     struct timeval timeout;
 
+    /* サーバー(新しい接続)と、つながっている全クライアントを、見張る対象にする。 */
     FD_ZERO(&read_set);
     FD_SET(server, &read_set);
 
@@ -1020,6 +1034,7 @@ static void wait_for_network_events(SOCKET server, SOCKET clients[],
     timeout.tv_sec = (long)(timeout_ms / 1000);
     timeout.tv_usec = (long)(timeout_ms % 1000) * 1000;
 
+    /* select() は、read_set を「読めるものだけが残った集まり」に書き換えて返す。 */
     int ready = select(0, &read_set, NULL, NULL, &timeout);
 
     if (ready == SOCKET_ERROR)
@@ -1031,7 +1046,7 @@ static void wait_for_network_events(SOCKET server, SOCKET clients[],
 
     if (ready == 0)
     {
-        return;
+        return;   /* 時間切れ: 何も起きなかった */
     }
 
     for (int i = 0; i < MAX_CLIENTS; i++)
@@ -1052,7 +1067,7 @@ static void wait_for_network_events(SOCKET server, SOCKET clients[],
         {
             close_client(clients, i, "receive error");
         }
-        /* Data sent by clients is not used; it is simply discarded. */
+        /* クライアントから届いたデータは、使わずに捨てる。 */
     }
 
     if (FD_ISSET(server, &read_set))
@@ -1062,7 +1077,7 @@ static void wait_for_network_events(SOCKET server, SOCKET clients[],
 }
 
 
-/* ---------- Measurement cycle ---------- */
+/* ---------- 計測 1 回分 ---------- */
 
 static void format_json(const Metrics *m, char *buffer, size_t size)
 {
@@ -1113,7 +1128,7 @@ static void run_measurement(int measurement_count, Sample *previous,
 
     print_metrics(&metrics, count_clients(clients));
 
-    /* CSV is written every time, regardless of client connections. */
+    /* CSV には、クライアントがいてもいなくても、毎回書く。 */
     log_system_metrics(&metrics);
 
     check_alerts(&metrics, alerts);
@@ -1181,7 +1196,7 @@ int main(void)
     printf("Logs       : %s/\n", LOG_DIR);
     printf("\nMonitoring started. Press Ctrl+C to stop.\n");
 
-    /* Baseline sample: the first measurement compares against it. */
+    /* 基準になる最初の計測。1 回目の計測は、これと比べる。 */
     take_sample(&previous);
 
     ULONGLONG next_measurement = previous.tick_ms + FIRST_MEASUREMENT_DELAY_MS;
@@ -1197,7 +1212,7 @@ int main(void)
             run_measurement(measurement_count, &previous, &alerts,
                             clients, latest, sizeof(latest));
 
-            /* Fixed-rate schedule; if we fell behind, skip missed slots. */
+            /* 予定の時刻を基準に、次の時刻を決める。遅れたら、間に合わなかった分はとばす。 */
             next_measurement += config.interval_ms;
             now = monotonic_ms();
 
@@ -1209,6 +1224,7 @@ int main(void)
             continue;
         }
 
+        /* 次の計測まで、最大 MAX_WAIT_SLICE_MS ずつ待つ(Ctrl+C にすぐ気づくため)。 */
         ULONGLONG remaining = next_measurement - now;
         DWORD wait_ms = remaining > MAX_WAIT_SLICE_MS
                       ? MAX_WAIT_SLICE_MS
