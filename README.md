@@ -518,6 +518,8 @@ Process Ranking → 計測5回に1回(約50秒ごと)
 
 👉 [ワークシートをダウンロード(PDF)](docs/yomitoki-c-system-monitor.pdf)
 
+👉 [Zennで第1回を読む(Web版・無料)](https://zenn.dev/m4meshiba/books/33a1298524b52a)
+
 ### どんな教材?
 
 AIに書いてもらったコードを「動いたからOK」で終わらせず、**自分で読んで、説明できるようになる**ための練習帳です。
