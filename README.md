@@ -1,5 +1,7 @@
 # C System Monitor Ver.4
 
+[![tests](https://github.com/M4meShibA/C-System-Monitor-Ver.4/actions/workflows/tests.yml/badge.svg)](https://github.com/M4meShibA/C-System-Monitor-Ver.4/actions/workflows/tests.yml)
+
 Windows環境のシステムリソースをC言語でリアルタイム取得し、TCP通信を介してPythonへ送信、Streamlitで可視化するシステム監視ダッシュボードです。
 
 C言語によるWindows APIを利用したシステム情報取得から、TCPソケット通信、Pythonによるデータ処理、Streamlitによる可視化までを一貫して実装しています。
