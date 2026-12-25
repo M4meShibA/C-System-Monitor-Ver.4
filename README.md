@@ -256,6 +256,11 @@ C System Monitor Ver.4
 ├─ src/
 │   └─ main.c
 │
+├─ tests/
+│   ├─ test_core.c             (C側の計算・判定・CSV・送信)
+│   ├─ test_monitor.py         (ビルドと、実際に動かすテスト)
+│   └─ test_live_monitor.py    (Python側の受信)
+│
 └─ README.md
 ```
 
@@ -380,6 +385,23 @@ streamlit run python\dashboard.py
 
 ---
 
+## 🧪 Test
+
+プロジェクトルートで実行します(GCCとPythonだけで動き、追加のパッケージは不要です)。GitHubにpushしたときも、Windows上で自動で動きます。
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+- **C側の関数**: CPU使用率の計算、32bitカウンタの一周、アラートのヒステリシス、CSVのエスケープ、部分送信など
+- **実際に動かすテスト**: `monitor.exe`をビルドして起動し、複数クライアントへの配信、切断、9人目の拒否、CSVへの記録、終了を確認
+- **Python側の受信**: 途中で切れたデータ、壊れた行、履歴の上限、再接続
+- **しきい値**: C側とPython側の値がそろっているか
+
+ビルドと実行は一時フォルダの中で行うため、`build/`と`logs/`には影響しません。Dashboardの画面(Streamlit)は、テストの対象外です。
+
+---
+
 ## 🔄 Data Flow
 
 システム起動後は以下の流れでデータが処理されます。
@@ -493,7 +515,7 @@ Process Ranking → 計測5回に1回(約50秒ごと)
 - [ ] Docker環境対応
 - [ ] ユーザー認証(現状は認証なしのローカル通信が前提。詳細はSecurity Notes参照)
 - [ ] Web API化
-- [ ] テストコード追加
+- [x] テストコード追加
 
 ---
 
