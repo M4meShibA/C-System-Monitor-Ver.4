@@ -341,8 +341,8 @@ timestamp,metric,level,previous_level,value
 ### 1. Clone
 
 ```bash
-git clone <repository-url>
-cd "C System Monitor Ver.4"
+git clone https://github.com/M4meShibA/C-System-Monitor-Ver.4.git
+cd C-System-Monitor-Ver.4
 ```
 
 ### 2. Install Python packages
